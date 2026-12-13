@@ -1,10 +1,12 @@
 """SLURM job generation, submission, and monitoring."""
 
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Optional, Dict
-from .ssh import execute_remote_command, SSHError
+from .config import SlurmConfig
+from .ssh import execute_remote_command, quote_remote_path, SSHError
 
 
 @dataclass
@@ -16,6 +18,49 @@ class JobStatus:
     total_tasks: int
     elapsed_time: Optional[str] = None
     time_limit: Optional[str] = None
+
+
+def _environment_commands(modules: list, environment: Optional[str]) -> str:
+    commands = "".join(f"module load {module}\n" for module in modules or [])
+    if environment:
+        commands += f"{environment}\n"
+    return commands
+
+
+def generate_uv_setup_script(
+    project_dir: str,
+    num_experiments: int,
+    slurm: SlurmConfig,
+    modules: list,
+    environment: Optional[str],
+    remote_run_dir: str,
+    job_name: str,
+) -> str:
+    """Generate a setup script runnable by Bash or as a single SLURM job."""
+    directives = [
+        f"#SBATCH --job-name={job_name}_uv",
+        f"#SBATCH --output={shlex.quote(f'{remote_run_dir}/slurm_uv_setup_%j.out')}",
+        f"#SBATCH --error={shlex.quote(f'{remote_run_dir}/slurm_uv_setup_%j.err')}",
+        f"#SBATCH --time={slurm.time_limit}",
+        f"#SBATCH --mem={slurm.memory}",
+        f"#SBATCH --cpus-per-task={slurm.cpus}",
+    ]
+    if slurm.partition:
+        directives.append(f"#SBATCH --partition={slurm.partition}")
+    if slurm.account:
+        directives.append(f"#SBATCH --account={slurm.account}")
+
+    return "\n".join([
+        "#!/bin/bash",
+        *directives,
+        "",
+        "set -e",
+        _environment_commands(modules, environment),
+        f"cd -- {quote_remote_path(remote_run_dir)}",
+        f"mkdir -p -- exp_{{1..{num_experiments}}}",
+        f'UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --locked --project {shlex.quote(project_dir)}',
+        "",
+    ])
 
 
 def generate_slurm_script(
@@ -32,7 +77,8 @@ def generate_slurm_script(
     environment: Optional[str],
     remote_run_dir: str,
     experiment_name: str,
-    timestamp: str
+    timestamp: str,
+    python_executable: str = "python",
 ) -> str:
     """Generate SLURM batch script for array job.
 
@@ -51,6 +97,7 @@ def generate_slurm_script(
         remote_run_dir: Remote run directory path
         experiment_name: Experiment name
         timestamp: Timestamp string
+        python_executable: Interpreter path from each task directory
 
     Returns:
         SLURM script content as string
@@ -58,8 +105,8 @@ def generate_slurm_script(
     # Build SBATCH directives
     sbatch_lines = [
         f"#SBATCH --job-name={experiment_name}_{timestamp}",
-        f"#SBATCH --output={remote_run_dir}/exp_%a/slurm_%A_%a.out",
-        f"#SBATCH --error={remote_run_dir}/exp_%a/slurm_%A_%a.err",
+        f"#SBATCH --output={shlex.quote(f'{remote_run_dir}/exp_%a/slurm_%A_%a.out')}",
+        f"#SBATCH --error={shlex.quote(f'{remote_run_dir}/exp_%a/slurm_%A_%a.err')}",
     ]
 
     # Array specification with max concurrent limit
@@ -88,31 +135,22 @@ def generate_slurm_script(
     script += "\n".join(sbatch_lines) + "\n"
     script += "\n"
 
-    # Load modules
-    if modules:
-        for module in modules:
-            script += f"module load {module}\n"
-        script += "\n"
-
-    # Environment activation
-    if environment:
-        script += f"{environment}\n"
-        script += "\n"
+    script += _environment_commands(modules, environment) + "\n"
 
     # Enable unbuffered Python output for real-time log visibility
     script += "export PYTHONUNBUFFERED=1\n"
     script += "\n"
 
     # Change to run directory
-    script += f"cd {remote_run_dir}\n"
+    script += f"cd {quote_remote_path(remote_run_dir)} || exit 1\n"
     script += "\n"
 
     # Create experiment subdirectory
     script += "# Create experiment subdirectory\n"
     script += "EXP_NUM=$(printf \"%d\" $SLURM_ARRAY_TASK_ID)\n"
     script += "EXP_DIR=\"exp_$EXP_NUM\"\n"
-    script += "mkdir -p $EXP_DIR\n"
-    script += "cd $EXP_DIR\n"
+    script += 'mkdir -p -- "$EXP_DIR" || exit 1\n'
+    script += 'cd -- "$EXP_DIR" || exit 1\n'
     script += "\n"
 
     # Parse parameters from CSV using an array for proper handling
@@ -146,12 +184,11 @@ NR==task+1 {
     # Otherwise, add ../ to reference parent directory
     # Use array expansion for proper argument handling (unquoted to pass as separate args)
     # Use -u flag for unbuffered output (real-time log visibility)
-    if script_path.startswith(".."):
-        script += f"echo \"Running: python -u {script_path} ${{PARAMS[@]}}\" >&2\n"
-        script += f"python -u {script_path} ${{PARAMS[@]}}\n"
-    else:
-        script += f"echo \"Running: python -u ../{script_path} ${{PARAMS[@]}}\" >&2\n"
-        script += f"python -u ../{script_path} ${{PARAMS[@]}}\n"
+    if not script_path.startswith(("..", "/")):
+        script_path = f"../{script_path}"
+    command = f"{shlex.quote(python_executable)} -u {shlex.quote(script_path)}"
+    script += f"printf 'Running: %s\\n' {shlex.quote(command)} >&2\n"
+    script += f'{command} "${{PARAMS[@]}}"\n'
     script += "\n"
 
     # Exit with script's exit code
@@ -165,7 +202,9 @@ def submit_slurm_job(
     remote_dir: str,
     host: str,
     user: str,
-    verbose: bool = False
+    verbose: bool = False,
+    script_name: str = "cluster_job.sh",
+    dependency_job_id: Optional[str] = None,
 ) -> str:
     """Submit SLURM job and return job ID.
 
@@ -175,6 +214,8 @@ def submit_slurm_job(
         host: SSH host
         user: SSH user
         verbose: Print details
+        script_name: Remote filename for this batch script
+        dependency_job_id: Wait for this job to succeed before running
 
     Returns:
         SLURM job ID
@@ -183,14 +224,13 @@ def submit_slurm_job(
         SSHError: If job submission fails
     """
     # Write script to temporary file on remote host
-    script_name = "cluster_job.sh"
-    script_path = f"{remote_dir}/{script_name}"
-
-    # Escape content for shell
-    escaped_content = slurm_script_content.replace("'", "'\\''")
+    script_path = quote_remote_path(f"{remote_dir}/{script_name}")
 
     # Write script to remote host
-    write_cmd = f"cat > {script_path} << 'EOF'\n{slurm_script_content}\nEOF"
+    delimiter = "EXPERIMENTS_SLURM"
+    while delimiter in slurm_script_content.splitlines():
+        delimiter += "_"
+    write_cmd = f"cat > {script_path} << '{delimiter}'\n{slurm_script_content}\n{delimiter}"
     return_code, output = execute_remote_command(
         host, user, write_cmd, verbose=verbose
     )
@@ -203,7 +243,12 @@ def submit_slurm_job(
     )
 
     # Submit job
-    submit_cmd = f"sbatch {script_path}"
+    dependency = ""
+    if dependency_job_id is not None:
+        if not dependency_job_id.isdecimal():
+            raise ValueError(f"Invalid SLURM dependency job ID: {dependency_job_id}")
+        dependency = f"--dependency=afterok:{dependency_job_id} --kill-on-invalid-dep=yes "
+    submit_cmd = f"sbatch {dependency}{script_path}"
     return_code, output = execute_remote_command(
         host, user, submit_cmd, verbose=verbose
     )

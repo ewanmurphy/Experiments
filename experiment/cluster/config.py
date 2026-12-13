@@ -35,6 +35,15 @@ class SyncConfig:
     from_cluster: List[str] = field(default_factory=lambda: [
         "exp_*/results.json", "exp_*/logs/**", "slurm_*.out", "slurm_*.err"
     ])
+    project_files: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class UvConfig:
+    """Project to stage and where to synchronize its environment."""
+
+    project: str = "."
+    setup: str = "login"
 
 
 @dataclass
@@ -45,6 +54,7 @@ class ClusterConfig:
     modules: List[str] = field(default_factory=list)
     environment: Optional[str] = None
     sync: SyncConfig = field(default_factory=SyncConfig)
+    uv: Optional[UvConfig] = None
 
 
 def _config_display_name(path: Path) -> str:
@@ -243,17 +253,35 @@ def load_cluster_config(config_path: str) -> ClusterConfig:
 
     # Parse sync patterns
     sync_data = data.get("sync", {})
+    project_files = sync_data.get("project_files", [])
+    if not isinstance(project_files, list) or not all(
+        isinstance(path, str) and path for path in project_files
+    ):
+        raise ValueError("cluster.yaml: sync.project_files must be a list of file paths")
     sync = SyncConfig(
         to_cluster=sync_data.get("to_cluster", SyncConfig().to_cluster),
-        from_cluster=sync_data.get("from_cluster", SyncConfig().from_cluster)
+        from_cluster=sync_data.get("from_cluster", SyncConfig().from_cluster),
+        project_files=project_files,
     )
+
+    uv_data = data.get("uv")
+    uv = None
+    if uv_data is not None:
+        if not isinstance(uv_data, dict):
+            raise ValueError("cluster.yaml: uv must be a mapping")
+        uv = UvConfig(project=uv_data.get("project", "."), setup=uv_data.get("setup", "login"))
+        if not isinstance(uv.project, str) or not uv.project:
+            raise ValueError("cluster.yaml: uv.project must be a relative directory path")
+        if uv.setup not in ("login", "slurm"):
+            raise ValueError("cluster.yaml: uv.setup must be 'login' or 'slurm'")
 
     return ClusterConfig(
         ssh=ssh,
         slurm=slurm,
         modules=modules,
         environment=environment,
-        sync=sync
+        sync=sync,
+        uv=uv,
     )
 
 
@@ -289,8 +317,10 @@ def merge_experiment_cluster_config(
         environment=experiment_override.get("environment", base.environment),
         sync=SyncConfig(
             to_cluster=base.sync.to_cluster.copy(),
-            from_cluster=base.sync.from_cluster.copy()
-        )
+            from_cluster=base.sync.from_cluster.copy(),
+            project_files=base.sync.project_files.copy(),
+        ),
+        uv=base.uv,
     )
 
     # Append experiment-specific modules
@@ -304,5 +334,7 @@ def merge_experiment_cluster_config(
             merged.sync.to_cluster.extend(sync_override["to_cluster"])
         if "from_cluster" in sync_override:
             merged.sync.from_cluster.extend(sync_override["from_cluster"])
+        if "project_files" in sync_override:
+            merged.sync.project_files.extend(sync_override["project_files"])
 
     return merged

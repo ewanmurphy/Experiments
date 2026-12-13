@@ -145,11 +145,14 @@ def extract_metadata(yaml_path: str) -> Dict[str, Any]:
     return metadata
 
 
-def yaml_to_csv(config_path: str) -> Tuple[Optional[str], Dict[str, Any]]:
+def yaml_to_csv(
+    config_path: str, output_csv: Optional[str] = None
+) -> Tuple[Optional[str], Dict[str, Any]]:
     """Convert YAML config to CSV file. All YAML files are treated as parameter specs.
 
     Args:
         config_path: Path to YAML file
+        output_csv: Optional destination for the generated CSV
 
     Returns:
         Tuple of (path to generated CSV file or None, metadata dictionary)
@@ -169,9 +172,9 @@ def yaml_to_csv(config_path: str) -> Tuple[Optional[str], Dict[str, Any]]:
     metadata = extract_metadata(str(path))
 
     # Generate CSV from YAML
-    output_csv = path.parent / f"{path.stem}_generated.csv"
-    generate_csv_from_yaml(str(path), str(output_csv))
-    return str(output_csv), metadata
+    output = output_csv or str(path.parent / f"{path.stem}_generated.csv")
+    generate_csv_from_yaml(str(path), output)
+    return output, metadata
 
 
 def load_csv(csv_path: str) -> List[Dict[str, Any]]:

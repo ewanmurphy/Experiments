@@ -333,6 +333,26 @@ project/
 └── cluster.yaml                   ← Fallback (not used in above)
 ```
 
+#### 1.2 Use a locked uv project on the cluster
+
+For example, add these settings to `cluster.yaml`.
+
+```yaml
+uv:
+  project: "."
+  setup: "login"
+
+sync:
+  project_files:
+    - "experiments/shared/helpers.py"
+```
+
+`uv.project` points to the directory containing `pyproject.toml` and `uv.lock`. It defaults to `.`. Paths in `uv.project` and `sync.project_files` are relative to the directory where you run `experiment cluster-submit`. List any extra modules, package source, workspace files, or configuration your project needs as individual files. Experiments includes the entry script and both dependency files automatically and preserves the directory layout in a per-run project snapshot. `sync.to_cluster` applies to files already in the run directory.
+
+With `setup: login`, Experiments runs `uv sync --locked` over SSH before submitting the array. Use `setup: slurm` to run the same command in a separate SLURM job using the configured partition, account, time limit, memory, and CPU count. In this mode, the array starts only if setup succeeds. The setup job ID appears in the submission output and `cluster-status`.
+
+The setup node needs `uv` on `PATH` and access to the locked dependencies or an existing uv cache. `modules` and `environment` can provide the tools and environment variables for setup. Each array task runs with the per-run Python environment and writes results to its usual `exp_<task>` directory. Run `experiment cluster-submit my_experiment --dry-run` to inspect the staged files and generated scripts locally.
+
 #### 2. SSH Configuration
 
 The tool uses your system's SSH configuration (~/.ssh/config). Ensure:

@@ -19,6 +19,9 @@ from experiment.config import (
     yaml_to_csv,
 )
 from experiment.runner import run_experiment
+from experiment.cluster.slurm import generate_uv_setup_script
+from experiment.cluster.ssh import execute_remote_command, quote_remote_path
+from experiment.cluster.uv import stage_uv_project
 from experiment.cluster import (
     find_cluster_config,
     find_cluster_configs,
@@ -513,8 +516,13 @@ def cluster_submit(
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(1)
 
-        # Generate CSV from config
-        generated_csv, metadata = yaml_to_csv(str(config_file))
+        # Generate the parameter CSV directly in the run directory.
+        timestamp = datetime.now().strftime("%Y_%b_%d_%Hh%Mm%Ss")
+        run_dir = exp_dir / timestamp
+        run_dir.mkdir(parents=True, exist_ok=cluster_cfg.uv is None)
+        generated_csv, metadata = yaml_to_csv(
+            str(config_file), output_csv=str(run_dir / "config_generated.csv")
+        )
         if not generated_csv:
             typer.echo(f"Error: Could not generate CSV from {config_file}", err=True)
             raise typer.Exit(1)
@@ -539,29 +547,38 @@ def cluster_submit(
             raise typer.Exit(1)
 
         # Load experiments from CSV
-        csv_path = Path(generated_csv)
-        experiments = load_csv(str(csv_path))
-
-        # Create local run directory
-        timestamp = datetime.now().strftime("%Y_%b_%d_%Hh%Mm%Ss")
-        run_dir = exp_dir / timestamp
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        # Move CSV to run directory
-        csv_in_run = run_dir / csv_path.name
-        csv_path.rename(csv_in_run)
+        experiments = load_csv(generated_csv)
+        if not experiments:
+            raise ValueError("The experiment configuration generated no tasks")
 
         if verbose:
             typer.echo(f"Submitting {len(experiments)} experiments to cluster")
             typer.echo(f"Host: {cluster_cfg.ssh.host}")
             typer.echo(f"Partition: {cluster_cfg.slurm.partition}")
 
-        # Generate SLURM script
-        # Script will be in parent experiment directory
-        # When running from exp_001 subdirectory, need to go up 2 levels (exp_001 -> run_dir -> exp_dir)
+        remote_run_dir = f"{cluster_cfg.ssh.remote_base_dir}/{experiment_name}/{timestamp}"
         script_basename = Path(script).name
+        task_script = f"../../{script_basename}"
+        python_executable = "python"
+        upload_patterns = ["config_generated.csv", "cluster_job.sh"]
+        setup_script_name = "cluster_uv_setup.sh"
+        setup_script = None
+        if cluster_cfg.uv is not None:
+            project_dir, staged_script, staged_files = stage_uv_project(
+                cwd, run_dir, cluster_cfg.uv.project, script_path, cluster_cfg.sync.project_files
+            )
+            task_script = f"../{staged_script.as_posix()}"
+            python_executable = "../.venv/bin/python"
+            setup_script = generate_uv_setup_script(
+                project_dir.as_posix(), len(experiments), cluster_cfg.slurm,
+                cluster_cfg.modules, cluster_cfg.environment, remote_run_dir,
+                f"{experiment_name}_{timestamp}",
+            )
+            (run_dir / setup_script_name).write_text(setup_script)
+            upload_patterns.extend([setup_script_name, "/project/***"])
+
         slurm_script = generate_slurm_script(
-            script_path=f"../../{script_basename}",
+            script_path=task_script,
             num_experiments=len(experiments),
             partition=cluster_cfg.slurm.partition,
             account=cluster_cfg.slurm.account,
@@ -572,9 +589,10 @@ def cluster_submit(
             max_concurrent=cluster_cfg.slurm.max_concurrent,
             modules=cluster_cfg.modules,
             environment=cluster_cfg.environment,
-            remote_run_dir=f"{cluster_cfg.ssh.remote_base_dir}/{experiment_name}/{timestamp}",
+            remote_run_dir=remote_run_dir,
             experiment_name=experiment_name,
-            timestamp=timestamp
+            timestamp=timestamp,
+            python_executable=python_executable,
         )
 
         # Write SLURM script locally for reference
@@ -584,11 +602,18 @@ def cluster_submit(
 
         if dry_run:
             typer.echo(f"[DRY-RUN] SLURM script generated at {slurm_script_path}")
+            if cluster_cfg.uv is not None:
+                typer.echo("[DRY-RUN] Staged uv project files:")
+                for path in staged_files:
+                    typer.echo(f"  {path.as_posix()}")
+                typer.echo(
+                    f"[DRY-RUN] Would run uv sync --locked on {cluster_cfg.uv.setup} "
+                    f"using {run_dir / setup_script_name}"
+                )
             typer.echo(f"[DRY-RUN] Would submit {len(experiments)} experiments")
             raise typer.Exit(0)
 
         # Create remote directory
-        remote_run_dir = f"{cluster_cfg.ssh.remote_base_dir}/{experiment_name}/{timestamp}"
         try:
             create_remote_directory(cluster_cfg.ssh.host, cluster_cfg.ssh.user, remote_run_dir, verbose=verbose)
         except SSHError as e:
@@ -599,22 +624,22 @@ def cluster_submit(
         if verbose:
             typer.echo("Syncing files to cluster...")
         try:
-            # First, sync script to remote experiment directory (parent directory)
-            remote_exp_dir = f"{cluster_cfg.ssh.remote_base_dir}/{experiment_name}"
-            rsync_to_cluster(
-                local_dir=str(exp_dir),
-                remote_dir=remote_exp_dir,
-                patterns=[script_basename],
-                host=cluster_cfg.ssh.host,
-                user=cluster_cfg.ssh.user,
-                verbose=verbose
-            )
+            if cluster_cfg.uv is None:
+                # Legacy runs look up the script in the shared experiment directory.
+                rsync_to_cluster(
+                    local_dir=str(exp_dir),
+                    remote_dir=f"{cluster_cfg.ssh.remote_base_dir}/{experiment_name}",
+                    patterns=[script_basename],
+                    host=cluster_cfg.ssh.host,
+                    user=cluster_cfg.ssh.user,
+                    verbose=verbose,
+                )
 
             # Then, sync run directory contents
             rsync_to_cluster(
                 local_dir=str(run_dir),
                 remote_dir=remote_run_dir,
-                patterns=["config_generated.csv", "cluster_job.sh"] + cluster_cfg.sync.to_cluster,
+                patterns=upload_patterns + cluster_cfg.sync.to_cluster,
                 host=cluster_cfg.ssh.host,
                 user=cluster_cfg.ssh.user,
                 verbose=verbose
@@ -623,11 +648,35 @@ def cluster_submit(
             typer.echo(f"Error syncing files to cluster: {e}", err=True)
             raise typer.Exit(1)
 
-        # Submit SLURM job
+        setup_job_id = None
+        host, user = cluster_cfg.ssh.host, cluster_cfg.ssh.user
         try:
-            job_id = submit_slurm_job(slurm_script, remote_run_dir, cluster_cfg.ssh.host, cluster_cfg.ssh.user, verbose=verbose)
+            if cluster_cfg.uv is not None:
+                if cluster_cfg.uv.setup == "slurm":
+                    setup_job_id = submit_slurm_job(
+                        setup_script, remote_run_dir, host, user, verbose=verbose,
+                        script_name=setup_script_name,
+                    )
+                    typer.echo(f"Submitted uv setup job {setup_job_id}")
+                else:
+                    typer.echo("Synchronizing the locked uv environment on the login node...")
+                    remote_setup = quote_remote_path(f"{remote_run_dir}/{setup_script_name}")
+                    return_code, output = execute_remote_command(
+                        host, user, f"bash {remote_setup}", verbose=verbose,
+                    )
+                    if return_code != 0:
+                        raise SSHError(f"uv environment setup failed:\n{output.strip()}")
+            job_id = submit_slurm_job(
+                slurm_script, remote_run_dir, host, user, verbose=verbose,
+                dependency_job_id=setup_job_id,
+            )
         except SSHError as e:
             typer.echo(f"Error submitting SLURM job: {e}", err=True)
+            if setup_job_id is not None:
+                try:
+                    cancel_job(setup_job_id, host, user, verbose=verbose)
+                except SSHError as cancel_error:
+                    typer.echo(f"Error cancelling uv setup job {setup_job_id}: {cancel_error}", err=True)
             raise typer.Exit(1)
 
         # Save run metadata
@@ -645,7 +694,8 @@ def cluster_submit(
                 user=cluster_cfg.ssh.user,
                 slurm_job_id=job_id,
                 partition=cluster_cfg.slurm.partition,
-                num_experiments=len(experiments)
+                num_experiments=len(experiments),
+                setup_job_id=setup_job_id,
             ),
             status="submitted",
             submitted_at=datetime.now().isoformat(),
@@ -668,7 +718,7 @@ def cluster_submit(
                 while True:
                     status = get_job_status(job_id, cluster_cfg.ssh.host, cluster_cfg.ssh.user, verbose=False)
                     typer.echo(f"[{status.job_id}] {status.state} - {status.completed_tasks}/{status.total_tasks} tasks")
-                    if status.state in ("COMPLETED", "FAILED"):
+                    if status.state in ("COMPLETED", "FAILED") or status.state.startswith("CANCELLED"):
                         break
                     time.sleep(30)
             except KeyboardInterrupt:
@@ -770,6 +820,8 @@ def cluster_status(
         typer.echo(f"Run ID: {run_id}")
         typer.echo(f"Experiment: {metadata.experiment_name}")
         typer.echo(f"SLURM Job ID: {metadata.cluster.slurm_job_id}")
+        if metadata.cluster.setup_job_id is not None:
+            typer.echo(f"SLURM uv setup job ID: {metadata.cluster.setup_job_id}")
 
         # Check if all tasks are actually done (SLURM may report COMPLETED before all tasks finish)
         all_done = status.total_tasks > 0 and status.completed_tasks == status.total_tasks

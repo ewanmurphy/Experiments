@@ -81,10 +81,20 @@ modules:
 # If not needed, comment out or leave empty:
 environment: "source ~/venv/bin/activate"
 
+# Uncomment to stage pyproject.toml and uv.lock and use a per-run environment.
+# Paths are relative to the directory where you run cluster-submit.
+# uv:
+#   project: "."
+#   setup: "login"  # Use "slurm" if setup must run on a compute node.
+
 # ============================================================================
 # File Synchronization Patterns (rsync format)
 # ============================================================================
 sync:
+  # Extra project files to stage in uv mode, preserving their paths.
+  # project_files:
+  #   - "experiments/shared/helpers.py"
+
   # Files to sync TO cluster before job submission
   # Use rsync include patterns (e.g., "*.py", "data/**", "src/")
   to_cluster:

@@ -15,6 +15,7 @@ class ClusterMetadata:
     num_experiments: int
     user: Optional[str] = None  # None when using SSH config alias
     partition: Optional[str] = None  # None uses cluster default
+    setup_job_id: Optional[str] = None
 
 
 @dataclass
